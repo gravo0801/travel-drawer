@@ -8,7 +8,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { User } from "firebase/auth";
-import { doc, getDoc, getFirestore, onSnapshot, serverTimestamp, setDoc } from "firebase/firestore";
+import { doc, getFirestore, onSnapshot, serverTimestamp, setDoc } from "firebase/firestore";
 import { firebaseApp } from "@/lib/firebase";
 import Icon from "./Icon";
 import "./voucher.css";
@@ -33,7 +33,7 @@ const positive = (v: unknown, max = 100) => Math.max(1, Math.min(max, Math.trunc
 const isRenew = (v: unknown) => /^(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(text(v));
 const localKey = (id: string) => `drawer.vouchers.v2.${id}`;
 const oldKey = (id: string) => `drawer.vouchers.v1.${id}`;
-const cloudKey = (id: string) => `drawer.vouchers.cloud.v1.${id}`;
+const syncedKey = (id: string) => `drawer.vouchers.synced.v1.${id}`;
 const dirtyKey = (id: string) => `drawer.vouchers.dirty.v1.${id}`;
 
 /* ───────────── 날짜·회차 계산 ───────────── */
@@ -149,88 +149,110 @@ const fromAny = (d: unknown): Ledger => {
   return EMPTY;
 };
 const isEmpty = (l: Ledger) => !l.cards.length;
+const same = (a: Ledger, b: Ledger) => JSON.stringify(a) === JSON.stringify(b);
+const nk = (v: string) => v.replace(/\s/g, "").toLowerCase();
+/** 두 기기에 서로 다른 기록이 있을 때: 지우지 않고 합칩니다 (같은 카드·바우처·기록은 하나로) */
+function mergeLedgers(base: Ledger, extra: Ledger): Ledger {
+  const out: Ledger = { cards: [...base.cards], benefits: [...base.benefits], records: [...base.records] };
+  const cardMap = new Map<string, string>(), benMap = new Map<string, string>();
+  for (const c of extra.cards) {
+    const hit = out.cards.find(x => x.id === c.id || (nk(x.issuer) === nk(c.issuer) && nk(x.name) === nk(c.name)));
+    if (hit) cardMap.set(c.id, hit.id); else { out.cards.push(c); cardMap.set(c.id, c.id); }
+  }
+  for (const b of extra.benefits) {
+    const cardId = cardMap.get(b.cardId) ?? b.cardId;
+    const hit = out.benefits.find(x => x.id === b.id || (x.cardId === cardId && nk(x.title) === nk(b.title)));
+    if (hit) benMap.set(b.id, hit.id); else { out.benefits.push({ ...b, cardId }); benMap.set(b.id, b.id); }
+  }
+  for (const r of extra.records) {
+    const benefitId = benMap.get(r.benefitId) ?? r.benefitId;
+    if (out.records.some(x => x.id === r.id || (x.benefitId === benefitId && x.kind === r.kind && x.date === r.date && x.count === r.count))) continue;
+    out.records.push({ ...r, benefitId });
+  }
+  return normalise(out);
+}
 
-/* ───────────── 저장소 (이 기기 + 선택 시 클라우드) ───────────── */
+/* ───────────── 저장소 (이 기기 + 클라우드 자동 동기화) ───────────── */
 function useLedger(user: User | null) {
   const [data, setData] = useState<Ledger>(EMPTY);
   const [mode, setMode] = useState<SyncMode>("loading");
-  const [cloudOn, setCloudOn] = useState(false);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const [tick, setTick] = useState(0);
   const pending = useRef(false);
+
+  const readLocal = (id: string): Ledger => {
+    try {
+      const v2 = localStorage.getItem(localKey(id));
+      if (v2) return normalise(JSON.parse(v2));
+      const v1 = localStorage.getItem(oldKey(id));
+      if (v1) { const m = migrateV1(JSON.parse(v1)); localStorage.setItem(localKey(id), JSON.stringify(m)); return m; }
+    } catch {}
+    return EMPTY;
+  };
+  const writeLocal = (id: string, l: Ledger) => { try { localStorage.setItem(localKey(id), JSON.stringify(l)); } catch {} };
 
   useEffect(() => {
     if (!user) return;
-    let cached = EMPTY;
-    try {
-      const v2 = localStorage.getItem(localKey(user.uid));
-      if (v2) cached = normalise(JSON.parse(v2));
-      else {
-        const v1 = localStorage.getItem(oldKey(user.uid));
-        if (v1) { cached = migrateV1(JSON.parse(v1)); localStorage.setItem(localKey(user.uid), JSON.stringify(cached)); }
-      }
-    } catch {}
-    setData(cached);
-    const enabled = localStorage.getItem(cloudKey(user.uid)) === "1";
-    if (enabled !== cloudOn) { setCloudOn(enabled); return; }
-    if (!enabled) { setMode("local"); return; }
+    const id = user.uid;
+    setData(readLocal(id));
     const app = firebaseApp();
-    if (!app) { setMode("local"); setMessage("Firebase 연결 설정을 확인해 주세요."); return; }
+    if (!app) { setMode("local"); setMessage("Firebase 연결 설정을 확인해 주세요. 이 기기에만 저장 중입니다."); return; }
     let dead = false;
     setMode("loading");
-    const ref = doc(getFirestore(app), "drawer_voucher_ledgers", user.uid);
+    const ref = doc(getFirestore(app), "drawer_voucher_ledgers", id);
+    const push = async (l: Ledger) => {
+      pending.current = true;
+      try {
+        await setDoc(ref, { schema: 2, ledger: l, updatedAt: serverTimestamp() });
+        try { localStorage.removeItem(dirtyKey(id)); localStorage.setItem(syncedKey(id), "1"); } catch {}
+      } finally { pending.current = false; }
+    };
     const unsub = onSnapshot(ref, (snap) => {
-      if (dead || pending.current) return;
-      if (localStorage.getItem(dirtyKey(user.uid)) === "1") {
-        setMode("local"); setMessage("이 기기에 클라우드에 올리지 못한 변경이 있습니다. JSON 백업 후 '클라우드로 저장'을 눌러 반영하세요."); return;
-      }
-      if (snap.exists()) {
-        const fresh = fromAny(snap.data());
-        setData(fresh);
-        try { localStorage.setItem(localKey(user.uid), JSON.stringify(fresh)); } catch {}
-        if (snap.data().schema !== 2 && !isEmpty(fresh)) void setDoc(ref, { schema: 2, ledger: fresh, updatedAt: serverTimestamp() }).catch(() => {});
-      } else if (!isEmpty(cached)) { setMode("local"); setMessage("클라우드에 아직 기록이 없습니다. '클라우드로 저장'을 눌러 올리세요."); return; }
-      setMode("cloud"); setMessage("");
-    }, (err) => { if (dead) return; setMode("local"); setMessage(`클라우드 접근 실패 (${err.code || "권한 또는 DB 설정"}). 이 기기에만 저장 중입니다.`); });
+      if (dead || pending.current || snap.metadata.hasPendingWrites) return;
+      void (async () => {
+        try {
+          const local = readLocal(id);
+          const dirty = localStorage.getItem(dirtyKey(id)) === "1";
+          const synced = localStorage.getItem(syncedKey(id)) === "1";
+          const remote = snap.exists() ? fromAny(snap.data()) : EMPTY;
+          let next = remote, upload = false, note = "";
+          if (dirty && !isEmpty(local)) { next = local; upload = true; }            // 올리지 못했던 변경을 먼저 반영
+          else if (!isEmpty(local) && isEmpty(remote) && !synced) { next = local; upload = true; note = "이 기기의 기록을 클라우드에 올렸습니다."; }
+          else if (!isEmpty(local) && !isEmpty(remote) && !synced && !same(local, remote)) { next = mergeLedgers(remote, local); upload = true; note = "이 기기와 클라우드의 기록을 합쳤습니다."; }
+          else if (snap.exists() && snap.data().schema !== 2 && !isEmpty(remote)) upload = true;
+          if (dead) return;
+          setData(next); writeLocal(id, next);
+          if (upload) await push(next); else { try { localStorage.setItem(syncedKey(id), "1"); } catch {} }
+          if (!dead) { setMode("cloud"); setMessage(note); }
+        } catch (e) {
+          if (!dead) { setMode("local"); setMessage(`클라우드 동기화 실패 (${(e as { code?: string }).code || "권한 또는 DB 설정"}). 이 기기에는 저장되어 있습니다.`); }
+        }
+      })();
+    }, (err) => { if (!dead) { setMode("local"); setMessage(`클라우드 접근 실패 (${err.code || "권한 또는 DB 설정"}). Firestore 규칙을 확인해 주세요. 이 기기에만 저장 중입니다.`); } });
     return () => { dead = true; unsub(); };
-  }, [user?.uid, cloudOn]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [user?.uid, tick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function save(input: Ledger) {
     if (!user) return;
     const next = normalise(input);
-    pending.current = true;
-    setData(next);
-    try { localStorage.setItem(localKey(user.uid), JSON.stringify(next)); } catch {}
-    if (!cloudOn || !firebaseApp()) { setMode("local"); pending.current = false; return; }
-    setBusy(true);
+    setData(next); writeLocal(user.uid, next);
+    const app = firebaseApp();
+    if (!app) { setMode("local"); return; }
+    pending.current = true; setBusy(true);
     try {
-      await setDoc(doc(getFirestore(firebaseApp()!), "drawer_voucher_ledgers", user.uid), { schema: 2, ledger: next, updatedAt: serverTimestamp() });
-      localStorage.removeItem(dirtyKey(user.uid)); setMode("cloud"); setMessage("");
+      await setDoc(doc(getFirestore(app), "drawer_voucher_ledgers", user.uid), { schema: 2, ledger: next, updatedAt: serverTimestamp() });
+      try { localStorage.removeItem(dirtyKey(user.uid)); localStorage.setItem(syncedKey(user.uid), "1"); } catch {}
+      setMode("cloud"); setMessage("");
     } catch (e) {
-      localStorage.setItem(dirtyKey(user.uid), "1"); setMode("local");
-      setMessage(`클라우드 저장 실패: ${(e as Error).message}. 이 기기에는 저장되었습니다.`);
+      try { localStorage.setItem(dirtyKey(user.uid), "1"); } catch {}
+      setMode("local");
+      setMessage(`클라우드 저장 실패: ${(e as Error).message}. 이 기기에는 저장되었습니다. 연결되면 자동으로 다시 올립니다.`);
     } finally { pending.current = false; setBusy(false); }
   }
 
-  async function connect() {
-    if (!user) return;
-    const app = firebaseApp();
-    if (!app) { setMessage("Firebase 로그인 설정이 없습니다."); return; }
-    setBusy(true);
-    try {
-      const ref = doc(getFirestore(app), "drawer_voucher_ledgers", user.uid);
-      const snap = await getDoc(ref);
-      const remote = snap.exists() ? fromAny(snap.data()) : EMPTY;
-      if (!isEmpty(data) && !isEmpty(remote) && JSON.stringify(data) !== JSON.stringify(remote) &&
-          !window.confirm("이 기기 기록으로 클라우드 기록을 덮어쓸까요? 먼저 JSON 백업을 권장합니다.")) return;
-      const chosen = isEmpty(data) ? remote : data;
-      await setDoc(ref, { schema: 2, ledger: chosen, updatedAt: serverTimestamp() });
-      try { localStorage.setItem(cloudKey(user.uid), "1"); localStorage.setItem(localKey(user.uid), JSON.stringify(chosen)); localStorage.removeItem(dirtyKey(user.uid)); } catch {}
-      setData(chosen); setCloudOn(true); setMode("cloud"); setMessage("클라우드 연결이 완료되었습니다.");
-    } catch (e) {
-      setMode("local"); setMessage(`클라우드 연결 실패: ${(e as Error).message}. Firestore DB와 보안 규칙을 확인해 주세요.`);
-    } finally { setBusy(false); }
-  }
+  /** 수동 재시도: 구독을 다시 시작해 즉시 동기화를 시도합니다 */
+  function connect() { setMode("loading"); setMessage(""); setTick(t => t + 1); }
   return { data, mode, message, busy, save, connect };
 }
 
@@ -440,13 +462,13 @@ export function VoucherManager({ user }: { user: User | null }) {
 
       <div className="vch-toolbar xcard">
         <div className="vch-sync"><span className={"vch-led " + (store.mode === "cloud" ? "ok" : "loc")} />
-          <div><b>{store.mode === "cloud" ? "클라우드 동기화" : store.mode === "loading" ? "연결 확인 중" : "브라우저에만 저장"}</b>
-            <small>{store.mode === "cloud" ? "로그인한 기기 사이에 기록이 공유됩니다." : "현재 기기의 데이터입니다. JSON 백업을 권장합니다."}</small></div></div>
+          <div><b>{store.mode === "cloud" ? "클라우드 동기화" : store.mode === "loading" ? "연결 확인 중" : "이 기기에만 저장 중"}</b>
+            <small>{store.mode === "cloud" ? "기록이 자동으로 저장되고, 로그인한 모든 기기에서 같은 내용이 보입니다." : "클라우드에 연결되면 자동으로 올립니다. 그때까지 JSON 백업을 권장합니다."}</small></div></div>
         <div className="vch-actions">
           <button className="xbtn line xsm" onClick={exportJson}><Icon n="move" size={15} />JSON 백업</button>
           <button className="xbtn line xsm" onClick={() => file.current?.click()}>JSON 가져오기</button>
           <input ref={file} type="file" accept=".json,application/json" hidden onChange={e => void importJson(e.target.files?.[0])} />
-          {store.mode !== "cloud" && <button className="xbtn line xsm" disabled={store.busy} onClick={() => void store.connect()}>{store.busy ? "연결 중…" : "클라우드로 저장"}</button>}
+          {store.mode !== "cloud" && <button className="xbtn line xsm" disabled={store.busy} onClick={() => store.connect()}>{store.busy ? "연결 중…" : "다시 동기화"}</button>}
         </div>
       </div>
       {(store.message || (alert && !cardF && !benF && !recF)) && <p className="vch-notice" role="status">{(!cardF && !benF && !recF && alert) || store.message}</p>}
