@@ -15,7 +15,7 @@ export type Voucher = {
 };
 type SyncMode = "loading" | "local" | "cloud";
 type VoucherForm = Omit<Voucher, "id" | "activities"> & { id: string };
-type ActivityForm = { voucherId: string; kind: ActivityKind; date: string; count: number; note: string };
+type ActivityForm = { voucherId: string; kind: ActivityKind; date: string; count: number; note: string; editId?: string };
 
 const nowKst = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
 const uid = () => (typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -69,6 +69,67 @@ const blank = (): VoucherForm => ({
   id: "", issuer: "", card: "", title: "", period: String(+nowKst().slice(0, 4)),
   quota: 1, expiresAt: "", note: "",
 });
+
+/* ── 날짜 고르기: 브라우저 기본 날짜 칸은 기기마다 순서(월/일/연)가 달라 잘못 입력되기 쉬워, 요일이 보이는 달력으로 고릅니다 ── */
+const WD = ["일", "월", "화", "수", "목", "금", "토"];
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const ymdOf = (y: number, m: number, d: number) => `${y}-${pad2(m + 1)}-${pad2(d)}`;
+export const fmtDay = (d: string) => d ? `${d.slice(0, 4)}년 ${+d.slice(5, 7)}월 ${+d.slice(8)}일 (${WD[new Date(Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8))).getUTCDay()]})` : "";
+type Preset = { label: string; value: () => string };
+const endOfMonth = () => { const t = nowKst(); return ymdOf(+t.slice(0, 4), +t.slice(5, 7) - 1, new Date(Date.UTC(+t.slice(0, 4), +t.slice(5, 7), 0)).getUTCDate()); };
+const EXPIRY_PRESETS: Preset[] = [
+  { label: "이번 달 말", value: endOfMonth },
+  { label: "올해 말", value: () => nowKst().slice(0, 4) + "-12-31" },
+  { label: "내년 말", value: () => (+nowKst().slice(0, 4) + 1) + "-12-31" },
+  { label: "1년 뒤", value: () => { const t = nowKst(); return ymdOf(+t.slice(0, 4) + 1, +t.slice(5, 7) - 1, +t.slice(8)); } },
+];
+
+function DateField({ label, value, onChange, optional, presets }: { label: string; value: string; onChange: (v: string) => void; optional?: boolean; presets?: Preset[] }) {
+  const [open, setOpen] = useState(false);
+  const base = value || nowKst();
+  const [view, setView] = useState({ y: +base.slice(0, 4), m: +base.slice(5, 7) - 1 });
+  const cal = useRef<HTMLDivElement | null>(null);
+  useEffect(() => { if (open) cal.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, [open]);
+  useEffect(() => { if (open) { const b = value || nowKst(); setView({ y: +b.slice(0, 4), m: +b.slice(5, 7) - 1 }); } }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  const today = nowKst();
+  const first = new Date(Date.UTC(view.y, view.m, 1)).getUTCDay();
+  const last = new Date(Date.UTC(view.y, view.m + 1, 0)).getUTCDate();
+  const cells: (string | null)[] = [...Array(first).fill(null), ...Array.from({ length: last }, (_, i) => ymdOf(view.y, view.m, i + 1))];
+  const mv = (n: number) => { const d = new Date(Date.UTC(view.y, view.m + n, 1)); setView({ y: d.getUTCFullYear(), m: d.getUTCMonth() }); };
+  const pick = (d: string) => { onChange(d); setOpen(false); };
+  return (
+    <div className="vch-date">
+      <span className="vch-date-l">{label}</span>
+      <div className="vch-date-row">
+        <button type="button" className={"vch-date-btn" + (open ? " on" : "") + (value ? "" : " empty")} aria-expanded={open} onClick={() => setOpen(o => !o)}>
+          <Icon n="calendar" size={16} /><b>{value ? fmtDay(value) : optional ? "날짜 없음 · 눌러서 선택" : "날짜 선택"}</b>
+          {value && daysTo(value) >= 0 && optional && <small>D-{daysTo(value)}</small>}
+        </button>
+        {optional && value && <button type="button" className="vch-date-x" onClick={() => { onChange(""); setOpen(false); }} aria-label={`${label} 지우기`}><Icon n="close" size={14} /></button>}
+      </div>
+      {open && <div ref={cal} className="tcal vch-cal" role="group" aria-label={`${label} 고르기`}>
+        <div className="tcal-h">
+          <button type="button" className="ibtn" onClick={() => mv(-12)} aria-label="이전 해"><Icon n="left" size={16} /><Icon n="left" size={16} className="l2" /></button>
+          <button type="button" className="ibtn" onClick={() => mv(-1)} aria-label="이전 달"><Icon n="left" size={18} /></button>
+          <b>{view.y}년 {view.m + 1}월</b>
+          <button type="button" className="ibtn" onClick={() => mv(1)} aria-label="다음 달"><Icon n="right" size={18} /></button>
+          <button type="button" className="ibtn" onClick={() => mv(12)} aria-label="다음 해"><Icon n="right" size={16} /><Icon n="right" size={16} className="l2" /></button>
+        </div>
+        <div className="tcal-g">
+          {WD.map((w, i) => <span key={w} className={"tw" + (i === 0 ? " sun" : i === 6 ? " sat" : "")}>{w}</span>)}
+          {cells.map((d, i) => d === null ? <span key={"e" + i} /> : (
+            <button type="button" key={d} onClick={() => pick(d)} aria-label={fmtDay(d)} aria-pressed={d === value}
+              className={"td" + (d === today ? " now" : "") + (i % 7 === 0 ? " sun" : i % 7 === 6 ? " sat" : "") + (d === value ? " s e" : "")}>{+d.slice(8)}</button>
+          ))}
+        </div>
+        <div className="vch-presets">
+          <button type="button" onClick={() => pick(today)}>오늘</button>
+          {presets?.map(p => <button type="button" key={p.label} onClick={() => pick(p.value())}>{p.label}</button>)}
+        </div>
+      </div>}
+    </div>
+  );
+}
 
 function useVoucherStore(user: User | null) {
   const [items, setItems] = useState<Voucher[]>([]);
@@ -198,6 +259,9 @@ export function VoucherManager({ user }: { user: User | null }) {
   const [query, setQuery] = useState("");
   const [alert, setAlert] = useState("");
   const file = useRef<HTMLInputElement | null>(null);
+  useEffect(() => { if (!editing) return; const k = (e: KeyboardEvent) => { if (e.key === "Escape") setEditing(null); }; addEventListener("keydown", k); return () => removeEventListener("keydown", k); }, [editing]);
+  const openEdit = (v: Voucher) => { setEditing({ ...v }); setActivity(null); setAlert(""); };
+  const openActivity = (f: ActivityForm) => { setActivity(f); setEditing(null); setAlert(""); };
   const periods = useMemo(() => [...new Set(store.items.map(v => v.period))].sort().reverse(), [store.items]);
   const list = useMemo(() => store.items
     .filter(v => (filter === "all" || v.period === filter) && `${v.issuer} ${v.card} ${v.title} ${v.note}`.toLowerCase().includes(query.trim().toLowerCase()))
@@ -205,6 +269,7 @@ export function VoucherManager({ user }: { user: User | null }) {
 
   async function saveBenefit() {
     if (!editing || !editing.issuer.trim() || !editing.title.trim()) { setAlert("카드사와 혜택 이름을 입력해 주세요."); return; }
+    if (editing.expiresAt && !date(editing.expiresAt)) { setAlert("만료일을 달력에서 다시 선택해 주세요."); return; }
     const old = store.items.find(x => x.id === editing.id);
     if (old && positive(editing.quota) < totals(old).used + totals(old).reserved) { setAlert("총 제공 횟수가 이미 사용·예약된 횟수보다 작을 수 없습니다."); return; }
     const v: Voucher = { ...editing, id: editing.id || uid(), issuer: editing.issuer.trim(), card: editing.card.trim(), title: editing.title.trim(),
@@ -213,15 +278,19 @@ export function VoucherManager({ user }: { user: User | null }) {
     await store.save([...store.items.filter(x => x.id !== v.id), v]);
     setEditing(null); setAlert("");
   }
-  async function addActivity() {
+  async function saveActivity() {
     if (!activity) return;
     const v = store.items.find(x => x.id === activity.voucherId);
     if (!v) return;
-    const t = totals(v);
-    if (activity.count > t.remaining) { setAlert(`남은 수량은 ${t.remaining}회입니다.`); return; }
-    const next = store.items.map(x => x.id === v.id ? { ...x, activities: [...x.activities, {
-      id: uid(), kind: activity.kind, date: activity.date || nowKst(), count: positive(activity.count), note: activity.note.trim().slice(0, 300),
-    }] } : x);
+    const prev = activity.editId ? v.activities.find(a => a.id === activity.editId) : undefined;
+    if (activity.editId && !prev) { setAlert("이 기록이 다른 기기에서 삭제되었습니다. 다시 확인해 주세요."); return; }
+    const room = totals(v).remaining + (prev?.count ?? 0);
+    const n = Math.trunc(Number(activity.count) || 0);
+    if (n < 1) { setAlert("횟수는 1 이상이어야 합니다."); return; }
+    if (n > room) { setAlert(`이 혜택에서 기록할 수 있는 횟수는 최대 ${room}회입니다. 더 필요하면 ‘혜택 수정’에서 총 제공 횟수를 늘려 주세요.`); return; }
+    if (!date(activity.date)) { setAlert("날짜를 선택해 주세요."); return; }
+    const rec: Activity = { id: prev?.id ?? uid(), kind: activity.kind, date: activity.date, count: n, note: activity.note.trim().slice(0, 300) };
+    const next = store.items.map(x => x.id !== v.id ? x : { ...x, activities: prev ? x.activities.map(a => a.id === prev.id ? rec : a) : [...x.activities, rec] });
     await store.save(next);
     setActivity(null); setAlert("");
   }
@@ -277,7 +346,7 @@ export function VoucherManager({ user }: { user: User | null }) {
           {store.mode !== "cloud" && <button className="xbtn line xsm" disabled={store.busy} onClick={() => void store.connect()}>{store.busy ? "연결 중…" : "클라우드로 저장"}</button>}
         </div>
       </div>
-      {(store.message || alert) && <p className="vch-notice" role="status">{alert || store.message}</p>}
+      {(store.message || (alert && !editing && !activity)) && <p className="vch-notice" role="status">{(!editing && !activity && alert) || store.message}</p>}
       <div className="vch-filters">
         <input aria-label="혜택 검색" placeholder="카드사 · 카드명 · 혜택 검색" value={query} onChange={e => setQuery(e.target.value)} />
         <select aria-label="혜택 연도" value={filter} onChange={e => setFilter(e.target.value)}>
@@ -301,31 +370,45 @@ export function VoucherManager({ user }: { user: User | null }) {
               <span style={{ width: `${Math.min(100, t.reserved / v.quota * 100)}%` }} className="reserved" />
             </div>
             <div className="vch-stats"><span>사용 <b>{t.used}</b></span><span>예약 <b>{t.reserved}</b></span><span>잔여 <b>{t.remaining}</b> / {v.quota}</span>
-              {v.expiresAt && <span className={remain !== null && remain >= 0 && remain <= 30 && t.remaining > 0 ? "vch-warning" : ""}>만료 {v.expiresAt}{remain !== null && remain >= 0 ? ` (D-${remain})` : ""}</span>}
             </div>
-            {v.note && <p className="vch-note">{v.note}</p>}
-            {v.activities.length > 0 && <ul className="vch-history">{[...v.activities].reverse().map(a => (
+            <button type="button" className={"vch-exp" + (!v.expiresAt ? " none" : remain !== null && remain < 0 ? " past" : remain !== null && remain <= 30 && t.remaining > 0 ? " soon" : "")} onClick={() => openEdit(v)} title="만료일 바꾸기">
+              <Icon n="calendar" size={14} />
+              {v.expiresAt ? <>만료 <b>{fmtDay(v.expiresAt)}</b>{remain !== null && (remain >= 0 ? <em>D-{remain}</em> : <em>지남</em>)}</> : <>만료일 미지정 <em>설정하기</em></>}
+            </button>
+            {v.note && <button type="button" className="vch-note" onClick={() => openEdit(v)} title="눌러서 메모 수정">{v.note}</button>}
+            {v.activities.length > 0 && <ul className="vch-history">{[...v.activities].sort((a, b) => b.date.localeCompare(a.date)).map(a => activity?.editId === a.id ? null : (
               <li key={a.id}><span className={"vch-dot " + a.kind} />
-                <span><b>{a.kind === "used" ? "사용 완료" : "예약·적용"} {a.count}회</b><small>{a.date}{a.note ? " · " + a.note : ""}</small></span>
+                <button type="button" className="vch-rec" onClick={() => openActivity({ voucherId: v.id, kind: a.kind, date: a.date, count: a.count, note: a.note, editId: a.id })} title="눌러서 이 기록 수정">
+                  <b>{a.kind === "used" ? "사용 완료" : "예약·적용"} {a.count}회</b><small>{fmtDay(a.date)}{a.note ? " · " + a.note : ""}</small>
+                </button>
                 {a.kind === "reserved" && <button className="vch-smallbtn" onClick={() => void confirmUsage(v.id, a.id)}>이용 완료로 전환</button>}
+                <button className="vch-smallbtn" onClick={() => openActivity({ voucherId: v.id, kind: a.kind, date: a.date, count: a.count, note: a.note, editId: a.id })}>수정</button>
                 <button className="vch-smallbtn" aria-label="기록 삭제" onClick={() => void removeActivity(v.id, a.id)}>삭제</button>
               </li>
             ))}</ul>}
             <div className="vch-cardactions">
-              <button className="xbtn line xsm" disabled={!t.remaining} onClick={() => { setActivity({ voucherId: v.id, kind: "reserved", date: nowKst(), count: 1, note: "" }); setEditing(null); }}>예약·적용 기록</button>
-              <button className="xbtn line xsm" disabled={!t.remaining} onClick={() => { setActivity({ voucherId: v.id, kind: "used", date: nowKst(), count: 1, note: "" }); setEditing(null); }}>사용 완료 기록</button>
-              <button className="vch-smallbtn" onClick={() => { setEditing({ ...v }); setActivity(null); }}>수정</button>
+              <button className="xbtn line xsm" disabled={!t.remaining} title={t.remaining ? "" : "남은 횟수가 없습니다"} onClick={() => openActivity({ voucherId: v.id, kind: "reserved", date: nowKst(), count: 1, note: "" })}>예약·적용 기록</button>
+              <button className="xbtn line xsm" disabled={!t.remaining} title={t.remaining ? "" : "남은 횟수가 없습니다"} onClick={() => openActivity({ voucherId: v.id, kind: "used", date: nowKst(), count: 1, note: "" })}>사용 완료 기록</button>
+              <button className="vch-smallbtn" onClick={() => openEdit(v)}>혜택 수정</button>
               <button className="vch-smallbtn" onClick={() => void removeBenefit(v.id)}>삭제</button>
             </div>
-            {activity?.voucherId === v.id && <div className="vch-subform">
-              <strong>{activity.kind === "reserved" ? "예약·적용" : "사용 완료"} 기록</strong>
+            {activity?.voucherId === v.id && (() => { const prev = activity.editId ? v.activities.find(a => a.id === activity.editId) : undefined; const room = t.remaining + (prev?.count ?? 0); return <div className="vch-subform">
+              <strong>{activity.editId ? "기록 수정" : (activity.kind === "reserved" ? "예약·적용" : "사용 완료") + " 기록"}</strong>
+              {alert && <p className="vch-notice" role="alert" style={{ margin: "0 0 10px" }}>{alert}</p>}
+              <div className="vch-kind" role="radiogroup" aria-label="구분">
+                {(["reserved", "used"] as const).map(k => <button type="button" key={k} role="radio" aria-checked={activity.kind === k} onClick={() => setActivity({ ...activity, kind: k })}>{k === "reserved" ? "예약·적용" : "사용 완료"}</button>)}
+              </div>
               <div className="vch-fields">
-                <label>날짜<input type="date" value={activity.date} onChange={e => setActivity({ ...activity, date: e.target.value })} /></label>
-                <label>횟수<input type="number" min="1" max={t.remaining} value={activity.count} onChange={e => setActivity({ ...activity, count: +e.target.value })} /></label>
+                <div className="wide"><DateField label="날짜" value={activity.date} onChange={d => setActivity({ ...activity, date: d })} /></div>
+                <label><span>횟수 <small>(최대 {room}회)</small></span><input type="number" inputMode="numeric" min="1" max={room} value={activity.count} onChange={e => setActivity({ ...activity, count: +e.target.value })} /></label>
                 <label className="wide">설명<input maxLength={300} placeholder="예: 방콕 호텔 예약 시 바우처 적용" value={activity.note} onChange={e => setActivity({ ...activity, note: e.target.value })} /></label>
               </div>
-              <div className="vch-formactions"><button className="xbtn line xsm" onClick={() => setActivity(null)}>취소</button><button className="xbtn xpri xsm" disabled={store.busy} onClick={() => void addActivity()}>기록 저장</button></div>
-            </div>}
+              <div className="vch-formactions">
+                {activity.editId && <button className="vch-smallbtn vch-del" onClick={() => { const id = activity.editId!; setActivity(null); void removeActivity(v.id, id); }}>이 기록 삭제</button>}
+                <button className="xbtn line xsm" onClick={() => { setActivity(null); setAlert(""); }}>취소</button>
+                <button className="xbtn xpri xsm" disabled={store.busy} onClick={() => void saveActivity()}>{activity.editId ? "수정 저장" : "기록 저장"}</button>
+              </div>
+            </div>; })()}
           </article>
         ); })}
       </div>
@@ -338,8 +421,8 @@ export function VoucherManager({ user }: { user: User | null }) {
             <label>카드명<input maxLength={100} placeholder="예: ROVL" value={editing.card} onChange={e => setEditing({ ...editing, card: e.target.value })} /></label>
             <label className="wide">혜택 이름 *<input maxLength={120} placeholder="예: 호텔 20만원 바우처" value={editing.title} onChange={e => setEditing({ ...editing, title: e.target.value })} /></label>
             <label>혜택 귀속 연도/기간<input maxLength={30} placeholder="예: 2026" value={editing.period} onChange={e => setEditing({ ...editing, period: e.target.value })} /></label>
-            <label>총 제공 횟수<input type="number" min="1" max="100" value={editing.quota} onChange={e => setEditing({ ...editing, quota: +e.target.value })} /></label>
-            <label className="wide">사용 만료일 (선택)<input type="date" value={editing.expiresAt} onChange={e => setEditing({ ...editing, expiresAt: e.target.value })} /></label>
+            <label>총 제공 횟수<input type="number" inputMode="numeric" min="1" max="100" value={editing.quota} onChange={e => setEditing({ ...editing, quota: +e.target.value })} /></label>
+            <div className="wide"><DateField label="사용 만료일 (선택)" optional value={editing.expiresAt} presets={EXPIRY_PRESETS} onChange={d => setEditing({ ...editing, expiresAt: d })} /></div>
             <label className="wide">메모<textarea rows={3} maxLength={700} placeholder="적용 조건·주의사항 등. 카드번호·인증정보는 입력하지 마세요." value={editing.note} onChange={e => setEditing({ ...editing, note: e.target.value })} /></label>
           </div>
           <footer><p className="hint">카드번호, 인증코드, 예약번호 등 민감한 식별정보는 저장하지 않는 것이 안전합니다.</p>
