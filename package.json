@@ -10,7 +10,8 @@
     "start": "next start",
     "lint": "tsc --noEmit",
     "gen:art": "node scripts/paint-defaults.mjs",
-    "import:pdf": "python3 -I scripts/import_naver_pdf.py"
+    "import:pdf": "python3 -I scripts/import_naver_pdf.py",
+    "test:vouchers": "node --experimental-strip-types --test tests/voucher-ledger.test.mjs"
   },
   "dependencies": {
     "firebase": "13.3.0",

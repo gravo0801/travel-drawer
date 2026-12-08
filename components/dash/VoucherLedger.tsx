@@ -13,163 +13,36 @@ import { firebaseApp } from "@/lib/firebase";
 import Icon from "./Icon";
 import "./voucher.css";
 
-/* ───────────── 데이터 ───────────── */
-type Kind = "reserved" | "used";
-type Unit = "cycle" | "month";
-export type Card = { id: string; issuer: string; name: string; renew: string; note: string };
-export type Benefit = { id: string; cardId: string; title: string; quota: number; unit: Unit; since: string; note: string };
-export type Rec = { id: string; benefitId: string; kind: Kind; date: string; count: number; note: string };
-export type Ledger = { cards: Card[]; benefits: Benefit[]; records: Rec[] };
-const EMPTY: Ledger = { cards: [], benefits: [], records: [] };
+import {
+  EMPTY, WD, nowKst, uid, isYmd, positive, pad2, ymdOf, utc, addDays, lastDay, fmtDay, dot,
+  daysTo, cycleOf, prevCycle, periodOf, tally, stateOf, stText, normalise,
+  migrateV1, fromAny, isEmpty, same, mergeLedgers, knownRenew, renewLabel,
+} from "@/lib/voucher-ledger";
+import type { Kind, Unit, Card, Benefit, Rec, Ledger, Cycle, St } from "@/lib/voucher-ledger";
+export { fmtDay, migrateV1 } from "@/lib/voucher-ledger";
+export type { Card, Benefit, Rec, Ledger } from "@/lib/voucher-ledger";
 
 type SyncMode = "loading" | "local" | "cloud";
-
-const nowKst = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
-const uid = () => (typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
-const text = (v: unknown, n = 160) => (typeof v === "string" ? v : "").trim().slice(0, n);
-const isYmd = (v: unknown) => /^\d{4}-\d{2}-\d{2}$/.test(text(v)) && !Number.isNaN(Date.parse(text(v)));
-const ymdOr = (v: unknown, d: string) => (isYmd(v) ? text(v) : d);
-const positive = (v: unknown, max = 100) => Math.max(1, Math.min(max, Math.trunc(Number(v) || 1)));
-const isRenew = (v: unknown) => /^(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(text(v));
 const localKey = (id: string) => `drawer.vouchers.v2.${id}`;
 const oldKey = (id: string) => `drawer.vouchers.v1.${id}`;
 const syncedKey = (id: string) => `drawer.vouchers.synced.v1.${id}`;
 const dirtyKey = (id: string) => `drawer.vouchers.dirty.v1.${id}`;
 
-/* ───────────── 날짜·회차 계산 ───────────── */
-const WD = ["일", "월", "화", "수", "목", "금", "토"];
-const pad2 = (n: number) => String(n).padStart(2, "0");
-const ymdOf = (y: number, m: number, d: number) => `${y}-${pad2(m + 1)}-${pad2(d)}`;
-const utc = (d: string) => new Date(Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8)));
-const addDays = (d: string, n: number) => { const x = utc(d); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
-const lastDay = (y: number, m1: number) => new Date(Date.UTC(y, m1, 0)).getUTCDate();
-export const fmtDay = (d: string) => d ? `${d.slice(0, 4)}년 ${+d.slice(5, 7)}월 ${+d.slice(8)}일 (${WD[utc(d).getUTCDay()]})` : "";
-const dot = (d: string) => `${d.slice(0, 4)}.${d.slice(5, 7)}.${d.slice(8)}`;
-const daysTo = (d: string) => Math.round((utc(d).getTime() - utc(nowKst()).getTime()) / 86400000);
-
-type Cycle = { start: string; end: string };
-/** 그 해의 마감일 (2월 29일 같은 날은 그 달 말일로 맞춤) */
-const endIn = (y: number, renew: string) => { const m = +renew.slice(0, 2), d = Math.min(+renew.slice(3), lastDay(y, m)); return ymdOf(y, m - 1, d); };
-/** 날짜 d가 속한 카드 회차 */
-function cycleOf(renew: string, d: string): Cycle {
-  const y = +d.slice(0, 4);
-  const end = d <= endIn(y, renew) ? endIn(y, renew) : endIn(y + 1, renew);
-  return { start: addDays(endIn(+end.slice(0, 4) - 1, renew), 1), end };
-}
-const prevCycle = (renew: string, c: Cycle) => cycleOf(renew, addDays(c.start, -1));
-/** 혜택 단위가 '매월'이면 그 달, 아니면 카드 회차 */
-function periodOf(card: Card, b: Benefit, d: string): Cycle {
-  if (b.unit === "month") { const y = +d.slice(0, 4), m = +d.slice(5, 7); return { start: ymdOf(y, m - 1, 1), end: ymdOf(y, m - 1, lastDay(y, m)) }; }
-  return cycleOf(card.renew, d);
-}
-const recsIn = (l: Ledger, b: Benefit, c: Cycle) => l.records.filter(r => r.benefitId === b.id && r.date >= c.start && r.date <= c.end);
-function tally(l: Ledger, b: Benefit, c: Cycle) {
-  const rs = recsIn(l, b, c);
-  const used = rs.filter(r => r.kind === "used").reduce((n, r) => n + r.count, 0);
-  const reserved = rs.filter(r => r.kind === "reserved").reduce((n, r) => n + r.count, 0);
-  return { rs, used, reserved, remaining: Math.max(0, b.quota - used - reserved) };
-}
-type St = "available" | "reserved" | "used" | "lapsed";
-const stText: Record<St, string> = { available: "사용 가능", reserved: "예약·적용", used: "사용 완료", lapsed: "소멸" };
-function stateOf(t: ReturnType<typeof tally>, past: boolean): St {
-  if (t.remaining === 0) return t.reserved > 0 && !past ? "reserved" : "used";
-  if (past) return "lapsed";
-  return t.reserved > 0 ? "reserved" : "available";
-}
-
-/* ───────────── 정리·이전 ───────────── */
-function normalise(input: unknown): Ledger {
-  const o = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
-  const cards: Card[] = [], benefits: Benefit[] = [], records: Rec[] = [];
-  const seen = new Set<string>();
-  for (const r of (Array.isArray(o.cards) ? o.cards : []).slice(0, 40)) {
-    const c = (r ?? {}) as Record<string, unknown>; const issuer = text(c.issuer, 60);
-    if (!issuer) continue; const id = text(c.id, 80) || uid(); if (seen.has(id)) continue; seen.add(id);
-    cards.push({ id, issuer, name: text(c.name, 100), renew: isRenew(c.renew) ? text(c.renew) : "12-31", note: text(c.note, 700) });
-  }
-  const cardIds = new Set(cards.map(c => c.id));
-  for (const r of (Array.isArray(o.benefits) ? o.benefits : []).slice(0, 200)) {
-    const b = (r ?? {}) as Record<string, unknown>; const title = text(b.title, 120); const cardId = text(b.cardId, 80);
-    if (!title || !cardIds.has(cardId)) continue; const id = text(b.id, 80) || uid(); if (seen.has(id)) continue; seen.add(id);
-    benefits.push({ id, cardId, title, quota: positive(b.quota), unit: b.unit === "month" ? "month" : "cycle", since: ymdOr(b.since, nowKst()), note: text(b.note, 700) });
-  }
-  const bIds = new Set(benefits.map(b => b.id));
-  for (const r of (Array.isArray(o.records) ? o.records : []).slice(0, 2000)) {
-    const a = (r ?? {}) as Record<string, unknown>; const benefitId = text(a.benefitId, 80);
-    if (!bIds.has(benefitId) || (a.kind !== "reserved" && a.kind !== "used")) continue;
-    const id = text(a.id, 80) || uid(); if (seen.has(id)) continue; seen.add(id);
-    records.push({ id, benefitId, kind: a.kind, date: ymdOr(a.date, nowKst()), count: positive(a.count), note: text(a.note, 300) });
-  }
-  return { cards, benefits, records };
-}
-
-/** 카드 이름으로 알려 주신 회차 마감일을 정합니다 (나중에 카드 설정에서 바꿀 수 있음) */
-function guessRenew(issuer: string, name: string, expires: string) {
-  const s = `${issuer} ${name}`.toLowerCase();
-  if (s.includes("삼성") && (s.includes("platinum") || s.includes("플래티넘") || s.includes("플래티늄"))) return "03-31";
-  if ((s.includes("kb") || s.includes("국민")) && (s.includes("rovl") || s.includes("로블"))) return "11-30";
-  return isYmd(expires) ? expires.slice(5) : "12-31";
-}
-const isSamsungPlat = (c: Card) => guessRenew(c.issuer, c.name, "") === "03-31";
-/** 삼성 The Platinum에 추가해 달라고 하신 항목 (횟수·조건은 카드사 안내 확인 후 수정) */
-const SAMSUNG_EXTRA = ["항공권 1+1 바우처", "Be My Guest", "아티제 음료 1+1"];
-
-/** 예전(바우처 한 장씩) 기록을 새 구조로 옮김 */
-export function migrateV1(input: unknown): Ledger {
-  const l: Ledger = { cards: [], benefits: [], records: [] };
-  const list = Array.isArray(input) ? input : [];
-  const today = nowKst();
-  for (const raw of list.slice(0, 150)) {
-    const v = (raw ?? {}) as Record<string, unknown>;
-    const issuer = text(v.issuer, 60), name = text(v.card, 100), title = text(v.title, 120);
-    if (!issuer || !title) continue;
-    let card = l.cards.find(c => c.issuer === issuer && c.name === name);
-    if (!card) { card = { id: uid(), issuer, name, renew: guessRenew(issuer, name, text(v.expiresAt)), note: "" }; l.cards.push(card); }
-    const acts = (Array.isArray(v.activities) ? v.activities : []) as Record<string, unknown>[];
-    const dates = acts.map(a => ymdOr(a.date, today)).sort();
-    const b: Benefit = { id: text(v.id, 80) || uid(), cardId: card.id, title, quota: positive(v.quota), unit: "cycle", since: cycleOf(card.renew, dates[0] ?? today).start, note: text(v.note, 700) };
-    l.benefits.push(b);
-    for (const a of acts) if (a.kind === "reserved" || a.kind === "used")
-      l.records.push({ id: text(a.id, 80) || uid(), benefitId: b.id, kind: a.kind, date: ymdOr(a.date, today), count: positive(a.count), note: text(a.note, 300) });
-  }
-  for (const c of l.cards.filter(isSamsungPlat)) {
-    const since = cycleOf(c.renew, today).start;
-    for (const t of SAMSUNG_EXTRA) if (!l.benefits.some(b => b.cardId === c.id && b.title.replace(/\s/g, "").toLowerCase().includes(t.replace(/\s|바우처/g, "").toLowerCase())))
-      l.benefits.push({ id: uid(), cardId: c.id, title: t, quota: 1, unit: "cycle", since, note: "제공 횟수·이용 조건은 카드사 안내를 확인해 수정하세요." });
-  }
-  return normalise(l);
-}
-const fromAny = (d: unknown): Ledger => {
-  const o = (d && typeof d === "object" ? d : {}) as Record<string, unknown>;
-  if (o.ledger) return normalise(o.ledger);
-  if (Array.isArray(o.cards)) return normalise(o);
-  if (Array.isArray(o.items)) return migrateV1(o.items);
-  if (Array.isArray(o.vouchers)) return migrateV1(o.vouchers);
-  if (Array.isArray(d)) return migrateV1(d);
-  return EMPTY;
-};
-const isEmpty = (l: Ledger) => !l.cards.length;
-const same = (a: Ledger, b: Ledger) => JSON.stringify(a) === JSON.stringify(b);
-const nk = (v: string) => v.replace(/\s/g, "").toLowerCase();
-/** 두 기기에 서로 다른 기록이 있을 때: 지우지 않고 합칩니다 (같은 카드·바우처·기록은 하나로) */
-function mergeLedgers(base: Ledger, extra: Ledger): Ledger {
-  const out: Ledger = { cards: [...base.cards], benefits: [...base.benefits], records: [...base.records] };
-  const cardMap = new Map<string, string>(), benMap = new Map<string, string>();
-  for (const c of extra.cards) {
-    const hit = out.cards.find(x => x.id === c.id || (nk(x.issuer) === nk(c.issuer) && nk(x.name) === nk(c.name)));
-    if (hit) cardMap.set(c.id, hit.id); else { out.cards.push(c); cardMap.set(c.id, c.id); }
-  }
-  for (const b of extra.benefits) {
-    const cardId = cardMap.get(b.cardId) ?? b.cardId;
-    const hit = out.benefits.find(x => x.id === b.id || (x.cardId === cardId && nk(x.title) === nk(b.title)));
-    if (hit) benMap.set(b.id, hit.id); else { out.benefits.push({ ...b, cardId }); benMap.set(b.id, b.id); }
-  }
-  for (const r of extra.records) {
-    const benefitId = benMap.get(r.benefitId) ?? r.benefitId;
-    if (out.records.some(x => x.id === r.id || (x.benefitId === benefitId && x.kind === r.kind && x.date === r.date && x.count === r.count))) continue;
-    out.records.push({ ...r, benefitId });
-  }
-  return normalise(out);
+/** 자정 경계와 잠든 탭 복귀 시 한국 날짜로 회차를 갱신합니다. */
+function useKstToday() {
+  const [today, setToday] = useState(nowKst);
+  useEffect(() => {
+    const refresh = () => setToday(nowKst());
+    const timer = window.setInterval(refresh, 30_000);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, []);
+  return today;
 }
 
 /* ───────────── 저장소 (이 기기 + 클라우드 자동 동기화) ───────────── */
@@ -264,7 +137,7 @@ function DateField({ label, value, onChange, presets, hint }: { label: string; v
   const [view, setView] = useState({ y: +base.slice(0, 4), m: +base.slice(5, 7) - 1 });
   const cal = useRef<HTMLDivElement | null>(null);
   useEffect(() => { if (open) { const b = value || nowKst(); setView({ y: +b.slice(0, 4), m: +b.slice(5, 7) - 1 }); cal.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }); } }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
-  const today = nowKst();
+  const today = useKstToday();
   const first = new Date(Date.UTC(view.y, view.m, 1)).getUTCDay();
   const cells: (string | null)[] = [...Array(first).fill(null), ...Array.from({ length: lastDay(view.y, view.m + 1) }, (_, i) => ymdOf(view.y, view.m, i + 1))];
   const mv = (n: number) => { const d = new Date(Date.UTC(view.y, view.m + n, 1)); setView({ y: d.getUTCFullYear(), m: d.getUTCMonth() }); };
@@ -300,7 +173,7 @@ function DateField({ label, value, onChange, presets, hint }: { label: string; v
 /* ───────────── 오버뷰 위젯 ───────────── */
 export function VoucherWidget({ user, onOpen }: { user: User | null; onOpen: () => void }) {
   const { data, mode } = useLedger(user);
-  const today = nowKst();
+  const today = useKstToday();
   let avail = 0, res = 0, used = 0;
   const rows = data.cards.map(c => {
     const cyc = cycleOf(c.renew, today); let left = 0;
@@ -309,14 +182,15 @@ export function VoucherWidget({ user, onOpen }: { user: User | null; onOpen: () 
   }).sort((a, b) => a.cyc.end.localeCompare(b.cyc.end));
   return (
     <div className="vch-widget">
+      <small className="vch-period-caption">각 카드의 현재 이용기간 기준 · 매월 혜택은 이번 달 기준</small>
       <div className="vch-metrics">
         <div><b>{avail}</b><small>사용 가능</small></div>
         <div><b>{res}</b><small>예약·적용</small></div>
         <div><b>{used}</b><small>사용 완료</small></div>
       </div>
       {!rows.length ? <p className="vch-empty">카드와 바우처를 등록하면 이번 회차의 남은 혜택과 마감일이 이곳에 표시됩니다.</p>
-        : <ul className="vch-next">{rows.map(({ c, cyc, left }) => { const d = daysTo(cyc.end); return (
-          <li key={c.id}><span><b>{c.name || c.issuer}</b><small>{c.issuer} · {dot(cyc.end)} 마감 · 남은 혜택 {left}개</small></span>
+        : <ul className="vch-next">{rows.map(({ c, cyc, left }) => { const d = daysTo(cyc.end, today); return (
+          <li key={c.id}><span><b>{c.name || c.issuer}</b><small>{dot(cyc.start)} ~ {dot(cyc.end)} · 잔여 {left}회</small><small>다음 발급 {dot(addDays(cyc.end, 1))}</small></span>
             <em className={left > 0 && d <= 30 ? "vch-urgent" : ""}>D-{d}</em></li>); })}</ul>}
       <div className="vch-bottom"><span><Icon n="lock" size={13} />{mode === "cloud" ? "클라우드 동기화" : mode === "loading" ? "확인 중" : "이 기기에 저장"}</span>
         <button className="addl" onClick={onOpen}>카드 혜택 관리 <Icon n="arrow" size={14} /></button>
@@ -334,7 +208,7 @@ const MONTHS = Array.from({ length: 12 }, (_, i) => i + 1);
 export function VoucherManager({ user }: { user: User | null }) {
   const store = useLedger(user);
   const L = store.data;
-  const today = nowKst();
+  const today = useKstToday();
   const [cardF, setCardF] = useState<CardForm | null>(null);
   const [benF, setBenF] = useState<BenefitForm | null>(null);
   const [recF, setRecF] = useState<RecForm | null>(null);
@@ -353,7 +227,7 @@ export function VoucherManager({ user }: { user: User | null }) {
 
   async function saveCard() {
     if (!cardF || !cardF.issuer.trim()) { setAlert("카드사를 입력해 주세요."); return; }
-    const c: Card = { ...cardF, id: cardF.id || uid(), issuer: cardF.issuer.trim(), name: cardF.name.trim(), note: cardF.note.trim() };
+    const c: Card = { ...cardF, id: cardF.id || uid(), issuer: cardF.issuer.trim(), name: cardF.name.trim(), renew: knownRenew(cardF.issuer, cardF.name) ?? cardF.renew, note: cardF.note.trim() };
     await store.save({ ...L, cards: [...L.cards.filter(x => x.id !== c.id), c] });
     closeAll();
   }
@@ -440,7 +314,7 @@ export function VoucherManager({ user }: { user: User | null }) {
         </div>
         <div className="vch-fields">
           <div className="wide"><DateField label="날짜 (예약·적용 또는 사용한 날)" value={recF.date} onChange={d => setRecF({ ...recF, date: d })}
-            hint={per ? `→ ${which} (${dot(per.start)} ~ ${dot(per.end)}) 기록으로 들어갑니다` : undefined} /></div>
+            hint={per ? `→ ${which} (${dot(per.start)} ~ ${dot(per.end)})에서 차감합니다. 예약 바우처는 숙박·탑승일 대신 예약·적용일을 유지하세요.` : undefined} /></div>
           <label><span>횟수 <small>(이 회차 최대 {room}회)</small></span><input type="number" inputMode="numeric" min="1" max={Math.max(1, room)} value={recF.count} onChange={e => setRecF({ ...recF, count: +e.target.value })} /></label>
           <label className="wide">설명<input maxLength={300} placeholder="예: 방콕 호텔 1박 예약에 적용" value={recF.note} onChange={e => setRecF({ ...recF, note: e.target.value })} /></label>
         </div>
@@ -456,7 +330,7 @@ export function VoucherManager({ user }: { user: User | null }) {
   return (
     <main className="pg vch-page">
       <div className="hello">
-        <div><p className="xeye">Your benefits, in one place</p><h1>카드 혜택 <em>관리</em></h1><p className="lead">카드마다 회차 마감일을 정하면, 바우처가 회차별로 새로 생기고 지난 회차의 미사용분은 소멸로 표시됩니다.</p></div>
+        <div><p className="xeye">Your benefits, in one place</p><h1>카드 혜택 <em>관리</em></h1><p className="lead">매년 새 발급일에 사용·예약 횟수를 새로 계산합니다. 이전 이용기간의 기록은 보관하고 미사용분은 소멸로 표시합니다.</p></div>
         <button className="xbtn xpri" onClick={() => { closeAll(); setCardF({ id: "", issuer: "", name: "", renew: "12-31", note: "" }); }}><Icon n="plus" size={17} />카드 추가</button>
       </div>
 
@@ -480,12 +354,12 @@ export function VoucherManager({ user }: { user: User | null }) {
 
       <div className="vch-cards">
         {cards.map(c => {
-          const cur = cycleOf(c.renew, today), dl = daysTo(cur.end);
+          const cur = cycleOf(c.renew, today), dl = daysTo(cur.end, today);
           const bens = L.benefits.filter(b => b.cardId === c.id).sort((a, b) => a.title.localeCompare(b.title, "ko"));
           const curT = bens.map(b => ({ b, per: periodOf(c, b, today), t: tally(L, b, periodOf(c, b, today)) }));
           const left = curT.reduce((n, x) => n + x.t.remaining, 0);
           // 지난 회차: 가장 이른 시작 회차부터 직전 회차까지
-          const earliest = bens.reduce((m, b) => (b.since < m ? b.since : m), cur.start);
+          const earliest = L.records.filter(r => bens.some(b => b.id === r.benefitId)).reduce((m, r) => r.date < m ? r.date : m, bens.reduce((m, b) => b.since < m ? b.since : m, cur.start));
           const pasts: Cycle[] = []; for (let p = prevCycle(c.renew, cur); p.end >= earliest && pasts.length < 6; p = prevCycle(c.renew, p)) pasts.push(p);
           return (
             <section key={c.id} className="xcard vch-cardbox">
@@ -497,9 +371,14 @@ export function VoucherManager({ user }: { user: User | null }) {
                 </div>
               </header>
               <div className={"vch-cycle" + (left > 0 && dl <= 30 ? " soon" : "")}>
-                <span><Icon n="calendar" size={15} />이번 회차 <b>{dot(cur.start)} ~ {dot(cur.end)}</b></span>
+                <span><Icon n="calendar" size={15} />현재 바우처 이용기간 <b>{dot(cur.start)} ~ {dot(cur.end)}</b></span>
                 <em>마감 D-{dl}</em>
-                <span className="vch-cycle-left">남은 바우처 <b>{left}</b>개</span>
+                <span className="vch-cycle-left">이번 기간 잔여 <b>{left}</b>회</span>
+              </div>
+              <div className="vch-renewal-info">
+                <strong>{renewLabel(c.renew)}</strong>
+                <span>다음 발급일 <b>{dot(addDays(cur.end, 1))}</b> · 연간 혜택은 새 이용기간에 다시 계산하며, 매월 혜택은 매월 1일 갱신</span>
+                <small>이전 기간의 미사용분은 이월되지 않습니다. 예약·적용 기록은 예약일 기준으로 차감하며, 이용 완료로 바꿔도 같은 기간에 남습니다.</small>
               </div>
               {c.note && <p className="vch-note">{c.note}</p>}
 
@@ -507,7 +386,7 @@ export function VoucherManager({ user }: { user: User | null }) {
                 {curT.map(({ b, per, t }) => { const st = stateOf(t, false); return (
                   <article key={b.id} className="vch-ben">
                     <div className="vch-cardhead">
-                      <div><h3>{b.title}</h3><small>{b.unit === "month" ? `매월 ${b.quota}회 · ${+per.start.slice(5, 7)}월분` : `회차당 ${b.quota}회`}</small></div>
+                      <div><h3>{b.title}</h3><small>{b.unit === "month" ? `매월 ${b.quota}회 · ${+per.start.slice(5, 7)}월분` : `현재 이용기간 ${b.quota}회`}</small></div>
                       <span className={"vch-status " + st}>{stText[st]}</span>
                     </div>
                     <div className="vch-progress" aria-label={`사용 ${t.used}회, 예약 ${t.reserved}회, 잔여 ${t.remaining}회`}>
@@ -531,18 +410,18 @@ export function VoucherManager({ user }: { user: User | null }) {
 
               {pasts.length > 0 && <div className="vch-past">
                 <button className="vch-pasthead" aria-expanded={!!pastOpen[c.id]} onClick={() => setPastOpen({ ...pastOpen, [c.id]: !pastOpen[c.id] })}>
-                  <Icon n={pastOpen[c.id] ? "down" : "right"} size={15} />지난 회차 {pasts.length}개
-                  <small>{(() => { const p = pasts[0]; const xs = bens.filter(b => b.unit === "cycle" && b.since <= p.end).map(b => stateOf(tally(L, b, p), true)); return `직전 회차: 사용 ${xs.filter(s => s === "used").length} · 소멸 ${xs.filter(s => s === "lapsed").length}`; })()}</small>
+                  <Icon n={pastOpen[c.id] ? "down" : "right"} size={15} />이전 이용기간 · 사용·소멸 내역 {pasts.length}개
+                  <small>{(() => { const p = pasts[0]; const xs = bens.filter(b => b.unit === "cycle" && b.since <= p.end).map(b => tally(L, b, p)); return `직전 기간: 사용 ${xs.reduce((n, t) => n + t.used, 0)}회 · 예약 ${xs.reduce((n, t) => n + t.reserved, 0)}회 · 소멸 ${xs.reduce((n, t) => n + t.remaining, 0)}회`; })()}</small>
                 </button>
                 {pastOpen[c.id] && pasts.map(p => (
                   <div key={p.end} className="vch-pastcyc">
                     <b className="vch-pastrange">{dot(p.start)} ~ {dot(p.end)}</b>
-                    <ul>{bens.filter(b => b.since <= p.end).map(b => {
-                      const t = tally(L, b, p); const st: St = b.unit === "month" ? (t.used + t.reserved > 0 ? "used" : "lapsed") : stateOf(t, true);
+                    <ul>{bens.filter(b => b.since <= p.end || L.records.some(r => r.benefitId === b.id && r.date >= p.start && r.date <= p.end)).map(b => {
+                      const t = tally(L, b, p); const st: St = b.unit === "month" ? (t.reserved > 0 ? "reserved" : t.used > 0 ? "used" : "lapsed") : stateOf(t, true);
                       return (
                         <li key={b.id}>
                           <div className="vch-pastrow"><span>{b.title}</span>
-                            <span className={"vch-status " + st}>{b.unit === "month" ? `${t.used + t.reserved}회 사용` : st === "used" ? `사용 ${t.used + t.reserved}/${b.quota}` : t.used + t.reserved > 0 ? `${t.used + t.reserved}/${b.quota} · ${t.remaining}회 소멸` : "소멸"}</span></div>
+                            <span className={"vch-status " + st}>{`사용 ${t.used}회 · 예약 ${t.reserved}회${b.unit === "cycle" ? ` · 미사용 ${t.remaining}회 소멸` : ""}`}</span></div>
                           {t.rs.length > 0 && <ul className="vch-history">{[...t.rs].sort((x, y) => y.date.localeCompare(x.date)).map(recRow)}</ul>}
                           {recEditor(b)}
                         </li>
@@ -564,7 +443,7 @@ export function VoucherManager({ user }: { user: User | null }) {
             <label>카드명<input maxLength={100} placeholder="예: ROVL" value={cardF.name} onChange={e => setCardF({ ...cardF, name: e.target.value })} /></label>
             <div className="wide vch-renew">
               <span className="vch-date-l">회차 마감일 (매년)</span>
-              <div className="vch-renew-row">
+              {knownRenew(cardF.issuer, cardF.name) ? <p className="vch-date-hint">{renewLabel(knownRenew(cardF.issuer, cardF.name)!)}</p> : <div className="vch-renew-row">
                 <select aria-label="월" value={+cardF.renew.slice(0, 2)} onChange={e => { const m = +e.target.value; const d = Math.min(+cardF.renew.slice(3), lastDay(2025, m)); setCardF({ ...cardF, renew: `${pad2(m)}-${pad2(d)}` }); }}>
                   {MONTHS.map(m => <option key={m} value={m}>{m}월</option>)}
                 </select>
@@ -572,8 +451,8 @@ export function VoucherManager({ user }: { user: User | null }) {
                   {Array.from({ length: lastDay(2025, +cardF.renew.slice(0, 2)) }, (_, i) => i + 1).map(d => <option key={d} value={d}>{d}일</option>)}
                 </select>
                 <button type="button" className="vch-presets-1" onClick={() => setCardF({ ...cardF, renew: `${cardF.renew.slice(0, 2)}-${pad2(lastDay(2025, +cardF.renew.slice(0, 2)))}` })}>말일</button>
-              </div>
-              <small className="vch-date-hint">이번 회차: {dot(cycleOf(cardF.renew, today).start)} ~ {dot(cycleOf(cardF.renew, today).end)} · 다음 날부터 새 바우처가 생깁니다</small>
+              </div>}
+              <small className="vch-date-hint">이번 회차: {dot(cycleOf(knownRenew(cardF.issuer, cardF.name) ?? cardF.renew, today).start)} ~ {dot(cycleOf(knownRenew(cardF.issuer, cardF.name) ?? cardF.renew, today).end)} · 다음 날부터 새 바우처가 생깁니다</small>
             </div>
             <label className="wide">메모<textarea rows={2} maxLength={700} placeholder="연회비 결제월, 실적 조건 등. 카드번호는 입력하지 마세요." value={cardF.note} onChange={e => setCardF({ ...cardF, note: e.target.value })} /></label>
           </div>
