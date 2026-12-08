@@ -430,7 +430,7 @@ export function VoucherManager({ user }: { user: User | null }) {
                     const st: St = b.unit === "month" ? (t.reserved > 0 ? "reserved" : t.used > 0 ? "used" : past ? "lapsed" : "available") : stateOf(t, past);
                     return <li key={b.id}>
                       <div className="vch-pastrow"><span>{b.title}</span>
-                        <span className={"vch-status " + st}>사용 {t.used}회 · 예약 {t.reserved}회{b.unit === "cycle" ? ` · ${past ? "미사용 " : "잔여 "}${t.remaining}회${past ? " 소멸" : ""}` : ""}</span>
+                        <span className={"vch-status " + st}>{b.notesByCycle?.[selected.end] && !t.rs.length ? "사용 메모 보관 · 횟수 미등록" : <>사용 {t.used}회 · 예약 {t.reserved}회{b.unit === "cycle" ? ` · ${past ? "미사용 " : "잔여 "}${t.remaining}회${past ? " 소멸" : ""}` : ""}</>}</span>
                       </div>
                       {b.notesByCycle?.[selected.end] && <p className="vch-note"><b>{selected.end.slice(0, 4)}년 회차 사용 메모</b><br />{b.notesByCycle[selected.end]}</p>}
                       {t.rs.length > 0 ? <ul className="vch-history">{[...t.rs].sort((x, y) => y.date.localeCompare(x.date)).map(recRow)}</ul> : <p className="vch-period-caption">{b.notesByCycle?.[selected.end] ? "사용 메모만 보관되어 있습니다. 횟수 기록은 별도 등록하지 않았습니다." : "등록된 사용·예약 기록이 없습니다."}</p>}
