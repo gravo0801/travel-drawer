@@ -2,8 +2,8 @@
 export type Kind = "reserved" | "used";
 export type Unit = "cycle" | "month";
 export type Card = { id: string; issuer: string; name: string; renew: string; note: string };
-export type Benefit = { id: string; cardId: string; title: string; quota: number; unit: Unit; since: string; note: string };
-export type Rec = { id: string; benefitId: string; kind: Kind; date: string; count: number; note: string };
+export type Benefit = { id: string; cardId: string; title: string; quota: number; unit: Unit; since: string; note: string; notesByCycle?: Record<string, string>; legacyNoteReviewed?: boolean };
+export type Rec = { id: string; benefitId: string; kind: Kind; date: string; count: number; note: string; cycleEnd?: string };
 export type Ledger = { cards: Card[]; benefits: Benefit[]; records: Rec[] };
 export const EMPTY: Ledger = { cards: [], benefits: [], records: [] };
 
@@ -42,7 +42,7 @@ export function periodOf(card: Card, b: Benefit, d: string): Cycle {
   if (b.unit === "month") { const y = +d.slice(0, 4), m = +d.slice(5, 7); return { start: ymdOf(y, m - 1, 1), end: ymdOf(y, m - 1, lastDay(y, m)) }; }
   return cycleOf(card.renew, d);
 }
-export const recsIn = (l: Ledger, b: Benefit, c: Cycle) => l.records.filter(r => r.benefitId === b.id && r.date >= c.start && r.date <= c.end);
+export const recsIn = (l: Ledger, b: Benefit, c: Cycle) => l.records.filter(r => r.benefitId === b.id && (b.unit === "cycle" && r.cycleEnd ? r.cycleEnd >= c.start && r.cycleEnd <= c.end : r.date >= c.start && r.date <= c.end));
 export function tally(l: Ledger, b: Benefit, c: Cycle) {
   const rs = recsIn(l, b, c);
   const used = rs.filter(r => r.kind === "used").reduce((n, r) => n + r.count, 0);
@@ -71,16 +71,64 @@ export function normalise(input: unknown): Ledger {
   for (const r of (Array.isArray(o.benefits) ? o.benefits : []).slice(0, 200)) {
     const b = (r ?? {}) as Record<string, unknown>; const title = text(b.title, 120); const cardId = text(b.cardId, 80);
     if (!title || !cardIds.has(cardId)) continue; const id = text(b.id, 80) || uid(); if (seen.has(id)) continue; seen.add(id);
-    benefits.push({ id, cardId, title, quota: positive(b.quota), unit: b.unit === "month" ? "month" : "cycle", since: ymdOr(b.since, nowKst()), note: text(b.note, 700) });
+    const notesByCycle: Record<string, string> = {};
+    if (b.notesByCycle && typeof b.notesByCycle === "object") for (const [end, note] of Object.entries(b.notesByCycle).slice(0, 100)) {
+      if (isYmd(end) && text(note, 2000)) notesByCycle[end] = text(note, 2000);
+    }
+    benefits.push({ id, cardId, title, ...(Object.keys(notesByCycle).length ? { notesByCycle } : {}), ...(b.legacyNoteReviewed === true ? { legacyNoteReviewed: true } : {}), quota: positive(b.quota), unit: b.unit === "month" ? "month" : "cycle", since: ymdOr(b.since, nowKst()), note: text(b.note, 700) });
   }
   const bIds = new Set(benefits.map(b => b.id));
   for (const r of (Array.isArray(o.records) ? o.records : []).slice(0, 2000)) {
     const a = (r ?? {}) as Record<string, unknown>; const benefitId = text(a.benefitId, 80);
     if (!bIds.has(benefitId) || (a.kind !== "reserved" && a.kind !== "used")) continue;
     const id = text(a.id, 80) || uid(); if (seen.has(id)) continue; seen.add(id);
-    records.push({ id, benefitId, kind: a.kind, date: ymdOr(a.date, nowKst()), count: positive(a.count), note: text(a.note, 300) });
+    records.push({ id, benefitId, kind: a.kind, date: ymdOr(a.date, nowKst()), count: positive(a.count), note: text(a.note, 300), ...(isYmd(a.cycleEnd) ? { cycleEnd: text(a.cycleEnd) } : {}) });
   }
-  return { cards, benefits, records };
+  return correctLegacyUsage({ cards, benefits, records });
+}
+
+/** 기존 사용 메모를 한 번만 보정합니다. 이후 새로 입력한 기록은 이동하지 않습니다. */
+export function correctLegacyUsage(l: Ledger): Ledger {
+  for (const b of l.benefits) {
+    if (b.legacyNoteReviewed) continue;
+    const c = l.cards.find(c => c.id === b.cardId);
+    const isRovl = c && /rovl|로블/i.test(`${c.issuer} ${c.name}`);
+    // 항공권 공통 메모에 잘못 들어간 숙박 내역만 제거하고 항공권 조건은 유지합니다.
+    if (c && knownRenew(c.issuer, c.name) && /항공권/.test(b.title)) {
+      b.note = b.note.split(/\n+/).filter(line => !(/숙박|투숙|호텔/.test(line) && /예약|20\d{2}|\d+월/.test(line) && !/항공|탑승|발권/.test(line))).join("\n").trim();
+    }
+    if (isRovl && b.unit === "cycle" && /호텔|숙박/.test(b.title) && /20\s*만|200[,.]?000/.test(b.title)) {
+      const end = "2026-11-30";
+      if (b.note) {
+        const prior = b.notesByCycle?.[end];
+        b.notesByCycle = { ...b.notesByCycle, [end]: prior ? `${prior}\n${b.note}` : b.note };
+        b.note = "";
+      }
+      for (const r of l.records) if (r.benefitId === b.id && !r.cycleEnd && r.date > end && r.date <= "2027-11-30") r.cycleEnd = end;
+      if (b.notesByCycle?.[end] || l.records.some(r => r.benefitId === b.id && (r.cycleEnd === end || r.date <= end))) b.since = b.since < "2025-12-01" ? b.since : "2025-12-01";
+    }
+    b.legacyNoteReviewed = true;
+  }
+  return l;
+}
+
+/** 회차명은 종료 연도 기준이며 실제 이용기간을 함께 표시합니다. */
+export const cycleLabel = (c: Cycle) => `${c.end.slice(0, 4)}년 회차 (${dot(c.start)} ~ ${dot(c.end)})`;
+export function historyPeriods(l: Ledger, card: Card, today: string): Cycle[] {
+  const current = cycleOf(card.renew, today), previous = prevCycle(card.renew, current);
+  const benefits = l.benefits.filter(b => b.cardId === card.id);
+  let earliest = previous.start;
+  for (const b of benefits) {
+    if (b.since < earliest) earliest = b.since;
+    for (const end of Object.keys(b.notesByCycle ?? {})) if (end < earliest) earliest = end;
+  }
+  for (const r of l.records.filter(r => benefits.some(b => b.id === r.benefitId))) {
+    const date = r.cycleEnd || r.date;
+    if (date < earliest) earliest = date;
+  }
+  const periods: Cycle[] = [];
+  for (let c = current; c.end >= earliest && periods.length < 100; c = prevCycle(card.renew, c)) periods.push(c);
+  return periods;
 }
 
 /** 사용자가 지정한 두 카드의 바우처 연도 마감일. 기존 v2 데이터에도 적용합니다. */
@@ -117,7 +165,7 @@ export function migrateV1(input: unknown): Ledger {
     const b: Benefit = { id: text(v.id, 80) || uid(), cardId: card.id, title, quota: positive(v.quota), unit: "cycle", since: cycleOf(card.renew, dates[0] ?? today).start, note: text(v.note, 700) };
     l.benefits.push(b);
     for (const a of acts) if (a.kind === "reserved" || a.kind === "used")
-      l.records.push({ id: text(a.id, 80) || uid(), benefitId: b.id, kind: a.kind, date: ymdOr(a.date, today), count: positive(a.count), note: text(a.note, 300) });
+      l.records.push({ id: text(a.id, 80) || uid(), benefitId: b.id, kind: a.kind, date: ymdOr(a.date, today), count: positive(a.count), note: text(a.note, 300), ...(isYmd(a.cycleEnd) ? { cycleEnd: text(a.cycleEnd) } : {}) });
   }
   for (const c of l.cards.filter(isSamsungPlat)) {
     const since = cycleOf(c.renew, today).start;

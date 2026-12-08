@@ -16,7 +16,7 @@ import "./voucher.css";
 import {
   EMPTY, WD, nowKst, uid, isYmd, positive, pad2, ymdOf, utc, addDays, lastDay, fmtDay, dot,
   daysTo, cycleOf, prevCycle, periodOf, tally, stateOf, stText, normalise,
-  migrateV1, fromAny, isEmpty, same, mergeLedgers, knownRenew, renewLabel,
+  migrateV1, fromAny, isEmpty, same, mergeLedgers, knownRenew, renewLabel, cycleLabel, historyPeriods,
 } from "@/lib/voucher-ledger";
 import type { Kind, Unit, Card, Benefit, Rec, Ledger, Cycle, St } from "@/lib/voucher-ledger";
 export { fmtDay, migrateV1 } from "@/lib/voucher-ledger";
@@ -93,7 +93,7 @@ function useLedger(user: User | null) {
           if (dirty && !isEmpty(local)) { next = local; upload = true; }            // 올리지 못했던 변경을 먼저 반영
           else if (!isEmpty(local) && isEmpty(remote) && !synced) { next = local; upload = true; note = "이 기기의 기록을 클라우드에 올렸습니다."; }
           else if (!isEmpty(local) && !isEmpty(remote) && !synced && !same(local, remote)) { next = mergeLedgers(remote, local); upload = true; note = "이 기기와 클라우드의 기록을 합쳤습니다."; }
-          else if (snap.exists() && snap.data().schema !== 2 && !isEmpty(remote)) upload = true;
+          else if (snap.exists() && !isEmpty(remote) && (snap.data().schema !== 2 || !Array.isArray(snap.data().ledger?.benefits) || snap.data().ledger.benefits.some((b: { legacyNoteReviewed?: boolean } | null) => b?.legacyNoteReviewed !== true))) upload = true;
           if (dead) return;
           setData(next); writeLocal(id, next);
           if (upload) await push(next); else { try { localStorage.setItem(syncedKey(id), "1"); } catch {} }
@@ -202,7 +202,7 @@ export function VoucherWidget({ user, onOpen }: { user: User | null; onOpen: () 
 /* ───────────── 관리 화면 ───────────── */
 type CardForm = Card;
 type BenefitForm = Benefit;
-type RecForm = { benefitId: string; kind: Kind; date: string; count: number; note: string; editId?: string };
+type RecForm = { benefitId: string; kind: Kind; date: string; count: number; note: string; cycleEnd?: string; editId?: string };
 const MONTHS = Array.from({ length: 12 }, (_, i) => i + 1);
 
 export function VoucherManager({ user }: { user: User | null }) {
@@ -214,7 +214,7 @@ export function VoucherManager({ user }: { user: User | null }) {
   const [recF, setRecF] = useState<RecForm | null>(null);
   const [query, setQuery] = useState("");
   const [alert, setAlert] = useState("");
-  const [pastOpen, setPastOpen] = useState<Record<string, boolean>>({});
+  const [historyEnd, setHistoryEnd] = useState<Record<string, string>>({});
   const file = useRef<HTMLInputElement | null>(null);
   useEffect(() => { if (!cardF && !benF) return; const k = (e: KeyboardEvent) => { if (e.key === "Escape") { setCardF(null); setBenF(null); } }; addEventListener("keydown", k); return () => removeEventListener("keydown", k); }, [cardF, benF]);
 
@@ -239,7 +239,7 @@ export function VoucherManager({ user }: { user: User | null }) {
   async function saveBenefit() {
     if (!benF || !benF.title.trim()) { setAlert("바우처 이름을 입력해 주세요."); return; }
     const card = L.cards.find(c => c.id === benF.cardId); if (!card) { setAlert("카드를 선택해 주세요."); return; }
-    const b: Benefit = { ...benF, id: benF.id || uid(), title: benF.title.trim(), quota: positive(benF.quota), note: benF.note.trim() };
+    const b: Benefit = { ...benF, id: benF.id || uid(), title: benF.title.trim(), quota: positive(benF.quota), legacyNoteReviewed: true, note: benF.note.trim() };
     const t = tally(L, b, periodOf(card, b, today));
     if (t.used + t.reserved > b.quota) { setAlert(`이번 회차에 이미 ${t.used + t.reserved}회가 기록되어 있어 제공 횟수를 그보다 줄일 수 없습니다.`); return; }
     await store.save({ ...L, benefits: [...L.benefits.filter(x => x.id !== b.id), b] });
@@ -254,15 +254,15 @@ export function VoucherManager({ user }: { user: User | null }) {
     const b = L.benefits.find(x => x.id === recF.benefitId); if (!b) return;
     const card = cardOf(b);
     if (!isYmd(recF.date)) { setAlert("날짜를 선택해 주세요."); return; }
-    const per = periodOf(card, b, recF.date);
+    const per = periodOf(card, b, b.unit === "cycle" && recF.cycleEnd ? recF.cycleEnd : recF.date);
     const prev = recF.editId ? L.records.find(r => r.id === recF.editId) : undefined;
     const t = tally({ ...L, records: L.records.filter(r => r.id !== recF.editId) }, b, per);
     const n = Math.trunc(Number(recF.count) || 0);
     if (n < 1) { setAlert("횟수는 1 이상이어야 합니다."); return; }
     if (n > t.remaining) { setAlert(`${dot(per.start)} ~ ${dot(per.end)} 회차에 남은 횟수는 ${t.remaining}회입니다. 날짜가 맞는지 확인하거나, 바우처 수정에서 제공 횟수를 늘려 주세요.`); return; }
-    const rec: Rec = { id: prev?.id ?? uid(), benefitId: b.id, kind: recF.kind, date: recF.date, count: n, note: recF.note.trim().slice(0, 300) };
+    const rec: Rec = { id: prev?.id ?? uid(), benefitId: b.id, kind: recF.kind, date: recF.date, count: n, note: recF.note.trim().slice(0, 300), ...(b.unit === "cycle" && recF.cycleEnd ? { cycleEnd: recF.cycleEnd } : {}) };
     const records = prev ? L.records.map(r => r.id === prev.id ? rec : r) : [...L.records, rec];
-    const benefits = rec.date < b.since ? L.benefits.map(x => x.id === b.id ? { ...x, since: per.start } : x) : L.benefits;
+    const benefits = per.start < b.since ? L.benefits.map(x => x.id === b.id ? { ...x, since: per.start } : x) : L.benefits;
     await store.save({ ...L, benefits, records });
     closeAll();
   }
@@ -293,15 +293,16 @@ export function VoucherManager({ user }: { user: User | null }) {
   /* 기록 줄 + 수정 상자 */
   const recRow = (r: Rec) => recF?.editId === r.id ? null : (
     <li key={r.id}><span className={"vch-dot " + r.kind} />
-      <button type="button" className="vch-rec" onClick={() => { closeAll(); setRecF({ benefitId: r.benefitId, kind: r.kind, date: r.date, count: r.count, note: r.note, editId: r.id }); }} title="눌러서 이 기록 수정">
+      <button type="button" className="vch-rec" onClick={() => { closeAll(); setRecF({ benefitId: r.benefitId, kind: r.kind, date: r.date, count: r.count, note: r.note, cycleEnd: r.cycleEnd, editId: r.id }); }} title="눌러서 이 기록 수정">
         <b>{r.kind === "used" ? "사용 완료" : "예약·적용"} {r.count}회</b><small>{fmtDay(r.date)}{r.note ? " · " + r.note : ""}</small>
       </button>
       {r.kind === "reserved" && <button className="vch-smallbtn" onClick={() => void markUsed(r)}>이용 완료로 전환</button>}
     </li>
   );
-  const recEditor = (b: Benefit) => {
+  const recEditor = (b: Benefit, shown?: Cycle) => {
     if (!recF || recF.benefitId !== b.id) return null;
-    const card = cardOf(b); const per = isYmd(recF.date) ? periodOf(card, b, recF.date) : null;
+    const card = cardOf(b); const per = isYmd(recF.date) ? periodOf(card, b, b.unit === "cycle" && recF.cycleEnd ? recF.cycleEnd : recF.date) : null;
+    if (shown && per && (per.end < shown.start || per.start > shown.end)) return null;
     const room = per ? tally({ ...L, records: L.records.filter(r => r.id !== recF.editId) }, b, per).remaining : 0;
     const cur = cycleOf(card.renew, today);
     const which = per && per.end < (b.unit === "month" ? periodOf(card, b, today).start : cur.start) ? "지난 회차" : per && per.start > (b.unit === "month" ? periodOf(card, b, today).end : cur.end) ? "다음 회차" : "이번 회차";
@@ -315,6 +316,10 @@ export function VoucherManager({ user }: { user: User | null }) {
         <div className="vch-fields">
           <div className="wide"><DateField label="날짜 (예약·적용 또는 사용한 날)" value={recF.date} onChange={d => setRecF({ ...recF, date: d })}
             hint={per ? `→ ${which} (${dot(per.start)} ~ ${dot(per.end)})에서 차감합니다. 예약 바우처는 숙박·탑승일 대신 예약·적용일을 유지하세요.` : undefined} /></div>
+          {b.unit === "cycle" && <label className="wide">차감할 바우처 회차<select value={recF.cycleEnd || ""} onChange={e => setRecF({ ...recF, cycleEnd: e.target.value || undefined })}>
+            <option value="">날짜에 맞춰 자동 선택</option>
+            {historyPeriods(L, card, recF.date > today ? recF.date : today).map(p => <option key={p.end} value={p.end}>{cycleLabel(p)}</option>)}
+          </select><small>예약·이용 날짜와 바우처 회차가 다르면 해당 회차를 직접 선택하세요.</small></label>}
           <label><span>횟수 <small>(이 회차 최대 {room}회)</small></span><input type="number" inputMode="numeric" min="1" max={Math.max(1, room)} value={recF.count} onChange={e => setRecF({ ...recF, count: +e.target.value })} /></label>
           <label className="wide">설명<input maxLength={300} placeholder="예: 방콕 호텔 1박 예약에 적용" value={recF.note} onChange={e => setRecF({ ...recF, note: e.target.value })} /></label>
         </div>
@@ -358,9 +363,9 @@ export function VoucherManager({ user }: { user: User | null }) {
           const bens = L.benefits.filter(b => b.cardId === c.id).sort((a, b) => a.title.localeCompare(b.title, "ko"));
           const curT = bens.map(b => ({ b, per: periodOf(c, b, today), t: tally(L, b, periodOf(c, b, today)) }));
           const left = curT.reduce((n, x) => n + x.t.remaining, 0);
-          // 지난 회차: 가장 이른 시작 회차부터 직전 회차까지
-          const earliest = L.records.filter(r => bens.some(b => b.id === r.benefitId)).reduce((m, r) => r.date < m ? r.date : m, bens.reduce((m, b) => b.since < m ? b.since : m, cur.start));
-          const pasts: Cycle[] = []; for (let p = prevCycle(c.renew, cur); p.end >= earliest && pasts.length < 6; p = prevCycle(c.renew, p)) pasts.push(p);
+          const periods = historyPeriods(L, c, today);
+          const selected = periods.find(p => p.end === historyEnd[c.id]) ?? periods[1] ?? cur;
+          const historyBens = bens.filter(b => b.since <= selected.end || !!b.notesByCycle?.[selected.end] || tally(L, b, selected).rs.length > 0);
           return (
             <section key={c.id} className="xcard vch-cardbox">
               <header className="vch-cardtop">
@@ -396,7 +401,8 @@ export function VoucherManager({ user }: { user: User | null }) {
                     <div className="vch-stats"><span>사용 <b>{t.used}</b></span><span>예약 <b>{t.reserved}</b></span><span>잔여 <b>{t.remaining}</b> / {b.quota}</span></div>
                     {b.note && <button type="button" className="vch-note" onClick={() => { closeAll(); setBenF({ ...b }); }} title="눌러서 메모 수정">{b.note}</button>}
                     {t.rs.length > 0 && <ul className="vch-history">{[...t.rs].sort((x, y) => y.date.localeCompare(x.date)).map(recRow)}</ul>}
-                    {recEditor(b)}
+                    {b.notesByCycle?.[cur.end] && <p className="vch-note"><b>이번 회차 사용 메모</b><br />{b.notesByCycle[cur.end]}</p>}
+                    {recEditor(b, per)}
                     <div className="vch-cardactions">
                       <button className="xbtn line xsm" disabled={!t.remaining} onClick={() => { closeAll(); setRecF({ benefitId: b.id, kind: "reserved", date: today, count: 1, note: "" }); }}>예약·적용 기록</button>
                       <button className="xbtn line xsm" disabled={!t.remaining} onClick={() => { closeAll(); setRecF({ benefitId: b.id, kind: "used", date: today, count: 1, note: "" }); }}>사용 완료 기록</button>
@@ -408,27 +414,31 @@ export function VoucherManager({ user }: { user: User | null }) {
                 <button className="vch-addben" onClick={() => { closeAll(); setBenF({ id: "", cardId: c.id, title: "", quota: 1, unit: "cycle", since: cur.start, note: "" }); }}><Icon n="plus" size={16} />이 카드에 바우처 추가</button>
               </div>
 
-              {pasts.length > 0 && <div className="vch-past">
-                <button className="vch-pasthead" aria-expanded={!!pastOpen[c.id]} onClick={() => setPastOpen({ ...pastOpen, [c.id]: !pastOpen[c.id] })}>
-                  <Icon n={pastOpen[c.id] ? "down" : "right"} size={15} />이전 이용기간 · 사용·소멸 내역 {pasts.length}개
-                  <small>{(() => { const p = pasts[0]; const xs = bens.filter(b => b.unit === "cycle" && b.since <= p.end).map(b => tally(L, b, p)); return `직전 기간: 사용 ${xs.reduce((n, t) => n + t.used, 0)}회 · 예약 ${xs.reduce((n, t) => n + t.reserved, 0)}회 · 소멸 ${xs.reduce((n, t) => n + t.remaining, 0)}회`; })()}</small>
-                </button>
-                {pastOpen[c.id] && pasts.map(p => (
-                  <div key={p.end} className="vch-pastcyc">
-                    <b className="vch-pastrange">{dot(p.start)} ~ {dot(p.end)}</b>
-                    <ul>{bens.filter(b => b.since <= p.end || L.records.some(r => r.benefitId === b.id && r.date >= p.start && r.date <= p.end)).map(b => {
-                      const t = tally(L, b, p); const st: St = b.unit === "month" ? (t.reserved > 0 ? "reserved" : t.used > 0 ? "used" : "lapsed") : stateOf(t, true);
-                      return (
-                        <li key={b.id}>
-                          <div className="vch-pastrow"><span>{b.title}</span>
-                            <span className={"vch-status " + st}>{`사용 ${t.used}회 · 예약 ${t.reserved}회${b.unit === "cycle" ? ` · 미사용 ${t.remaining}회 소멸` : ""}`}</span></div>
-                          {t.rs.length > 0 && <ul className="vch-history">{[...t.rs].sort((x, y) => y.date.localeCompare(x.date)).map(recRow)}</ul>}
-                          {recEditor(b)}
-                        </li>
-                      ); })}</ul>
-                  </div>
-                ))}
-              </div>}
+              <details className="vch-past vch-year-history">
+                <summary>회차별 사용처 조회 · {selected.end.slice(0, 4)}년 회차</summary>
+                <label className="vch-history-select">조회할 바우처 회차
+                  <select aria-label={`${c.name || c.issuer} 조회 회차`} value={selected.end} onChange={e => { closeAll(); setHistoryEnd({ ...historyEnd, [c.id]: e.target.value }); }}>
+                    {periods.map(p => <option key={p.end} value={p.end}>{cycleLabel(p)}{p.end === cur.end ? " · 현재" : ""}</option>)}
+                  </select>
+                </label>
+                <div className="vch-pastcyc">
+                  <b className="vch-pastrange">{cycleLabel(selected)}</b>
+                  <p className="vch-period-caption">회차는 만료되는 연도를 기준으로 표시합니다. 사용처·예약 내용은 아래 기록 또는 사용 메모에서 확인하세요.</p>
+                  {!historyBens.length && <p className="vch-empty">이 회차에 등록된 바우처 내역이 없습니다.</p>}
+                  <ul>{historyBens.map(b => {
+                    const t = tally(L, b, selected), past = selected.end < cur.start;
+                    const st: St = b.unit === "month" ? (t.reserved > 0 ? "reserved" : t.used > 0 ? "used" : past ? "lapsed" : "available") : stateOf(t, past);
+                    return <li key={b.id}>
+                      <div className="vch-pastrow"><span>{b.title}</span>
+                        <span className={"vch-status " + st}>사용 {t.used}회 · 예약 {t.reserved}회{b.unit === "cycle" ? ` · ${past ? "미사용 " : "잔여 "}${t.remaining}회${past ? " 소멸" : ""}` : ""}</span>
+                      </div>
+                      {b.notesByCycle?.[selected.end] && <p className="vch-note"><b>{selected.end.slice(0, 4)}년 회차 사용 메모</b><br />{b.notesByCycle[selected.end]}</p>}
+                      {t.rs.length > 0 ? <ul className="vch-history">{[...t.rs].sort((x, y) => y.date.localeCompare(x.date)).map(recRow)}</ul> : <p className="vch-period-caption">{b.notesByCycle?.[selected.end] ? "사용 메모만 보관되어 있습니다. 횟수 기록은 별도 등록하지 않았습니다." : "등록된 사용·예약 기록이 없습니다."}</p>}
+                      {selected.end !== cur.end && recEditor(b, selected)}
+                    </li>;
+                  })}</ul>
+                </div>
+              </details>
             </section>
           );
         })}
@@ -471,7 +481,7 @@ export function VoucherManager({ user }: { user: User | null }) {
             <label>제공 횟수<input type="number" inputMode="numeric" min="1" max="100" value={benF.quota} onChange={e => setBenF({ ...benF, quota: +e.target.value })} /></label>
             <label>주기<select value={benF.unit} onChange={e => setBenF({ ...benF, unit: e.target.value as Unit })}><option value="cycle">카드 회차마다</option><option value="month">매월</option></select></label>
             <div className="wide"><DateField label="기록 시작일" value={benF.since} onChange={d => setBenF({ ...benF, since: d })} hint="이 날짜 이전 회차는 '지난 회차'에 표시하지 않습니다" /></div>
-            <label className="wide">메모<textarea rows={3} maxLength={700} placeholder="이용 조건·주의사항 등. 예약번호·인증정보는 입력하지 마세요." value={benF.note} onChange={e => setBenF({ ...benF, note: e.target.value })} /></label>
+            <label className="wide">공통 메모 (매 회차 유지되는 이용 조건)<textarea rows={3} maxLength={700} placeholder="이용 조건·주의사항을 적으세요. 실제 사용처는 예약·사용 기록에 입력하면 해당 회차에만 표시됩니다." value={benF.note} onChange={e => setBenF({ ...benF, note: e.target.value })} /></label>
           </div>
           <footer><p className="hint">바우처는 한 번만 등록하면 매 회차 새로 생깁니다.</p>
             <div className="xrow"><button className="xbtn line" onClick={closeAll}>취소</button><button className="xbtn xpri" disabled={store.busy} onClick={() => void saveBenefit()}><Icon n="check" size={16} />저장</button></div></footer>

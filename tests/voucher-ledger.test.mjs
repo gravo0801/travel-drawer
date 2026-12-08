@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalise, cycleOf, periodOf, tally, stateOf, migrateV1, mergeLedgers, nowKst } from '../lib/voucher-ledger.ts';
+import { normalise, cycleOf, periodOf, tally, stateOf, migrateV1, mergeLedgers, nowKst, fromAny, historyPeriods, cycleLabel } from '../lib/voucher-ledger.ts';
 
 const cards = [
   { id: 'rovl', issuer: 'KB국민카드', name: 'ROVL', renew: '12-31', note: '' },
@@ -93,4 +93,50 @@ test('일부만 사용한 이전 기간의 잔여는 소멸하며 새 기간에 
   const past = tally(l, b, periodOf(c, b, '2026-11-30'));
   assert.deepEqual([past.used, past.remaining, stateOf(past, true)], [1, 2, 'lapsed']);
   assert.equal(tally(l, b, periodOf(c, b, '2026-12-01')).remaining, 3);
+});
+
+
+test('항공권 공통 메모에서 잘못 붙은 숙박 내역만 제거', () => {
+  const l = normalise({ cards, benefits: [{ ...benefit, cardId: 'samsung', title: '항공권 1+1 바우처', note: '항공권 발권 시 적용\n2027-01-23 ~ 24 예시 호텔 숙박 예약함.' }], records: [] });
+  assert.equal(l.benefits[0].note, '항공권 발권 시 적용');
+  assert.equal(l.records.length, 0);
+  assert.deepEqual(normalise(l), l);
+});
+
+test('ROVL 호텔 할인 메모와 잘못 차감된 기록을 2026년 회차로 보관', () => {
+  const l = normalise({ cards, benefits: [{ ...benefit, title: '호텔 20만원 할인 바우처', note: '예시 호텔에서 사용', since: '2026-12-01' }], records: [{ ...booking, date: '2027-01-23' }] });
+  const b = l.benefits[0], c = l.cards[0];
+  assert.equal(b.note, '');
+  assert.equal(b.notesByCycle['2026-11-30'], '예시 호텔에서 사용');
+  assert.equal(l.records[0].date, '2027-01-23');
+  assert.equal(l.records[0].cycleEnd, '2026-11-30');
+  assert.equal(tally(l, b, periodOf(c, b, '2026-12-08')).remaining, 1);
+  assert.equal(tally(l, b, periodOf(c, b, '2026-11-30')).reserved, 1);
+  assert.equal(tally(l, b, periodOf(c, b, '2026-11-30')).remaining, 0);
+  assert.deepEqual(normalise(l), l);
+  assert.deepEqual(fromAny(JSON.parse(JSON.stringify({ ledger: l }))), l);
+});
+
+test('보정 이후 새로 등록한 현재 회차 사용 기록과 공통 메모는 다시 이동하지 않음', () => {
+  const l = normalise({ cards, benefits: [{ ...benefit, title: '호텔 20만원 할인', note: '기존 사용처' }], records: [] });
+  l.benefits[0].note = '새 공통 조건';
+  l.records.push({ ...booking, id: 'current', date: '2026-12-08', kind: 'used' });
+  const again = normalise(l), b = again.benefits[0];
+  assert.equal(b.note, '새 공통 조건');
+  assert.equal(again.records[0].cycleEnd, undefined);
+  assert.equal(tally(again, b, periodOf(again.cards[0], b, '2026-12-08')).used, 1);
+});
+
+test('기록 시작일이 이번 회차여도 2026년 회차 선택 가능하며 회차별 기간을 표시', () => {
+  const l = normalise({ cards, benefits: [{ ...benefit, since: '2026-12-01' }], records: [] });
+  const periods = historyPeriods(l, l.cards[0], '2026-12-08');
+  assert.deepEqual(periods.slice(0, 2), [{ start: '2026-12-01', end: '2027-11-30' }, { start: '2025-12-01', end: '2026-11-30' }]);
+  assert.equal(cycleLabel(periods[1]), '2026년 회차 (2025.12.01 ~ 2026.11.30)');
+});
+
+test('이전 회차 지정 기록을 완료 처리해도 현재 회차에서 차감되지 않음', () => {
+  const l = ledger(), c = l.cards[0];
+  l.records[0] = { ...booking, date: '2027-01-23', cycleEnd: '2026-11-30', kind: 'used' };
+  assert.equal(tally(l, benefit, periodOf(c, benefit, '2026-11-30')).used, 1);
+  assert.equal(tally(l, benefit, periodOf(c, benefit, '2027-01-23')).remaining, 1);
 });
