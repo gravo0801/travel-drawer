@@ -293,6 +293,7 @@ function Overview({ user, saveCities, saveVisited, savePart, savedVisited, posts
           </div>
         </section>
       )}
+      <TravelRates />
       {on.length > 0 && <section className={"grid" + (edit ? " editing" : "")}>{on.map((w) => (
         <article key={w} data-w={w} data-s={cfg.sizes?.[w] ?? undefined} className={"xcard w-" + w + (dragW === w ? " dragging" : "")}>
           <header className="ch"><span className="ci"><Icon n={WICON[w]} size={18} /></span><h3>{WNAME[w]}</h3></header>
@@ -443,6 +444,56 @@ function TripsW({ trips, setTrips }: { trips: Trip[]; setTrips: (t: Trip[]) => v
 /* 네이버 → 새 블로그 이전 진행률 */
 type MtData = { balance: number; date: string; limit: number; goal: number; points: { d: string; v: number }[]; prev?: { d: string; v: number } };
 const won = (n: number) => Math.round(n).toLocaleString("ko-KR");
+const currencies = [
+  ["THB", "태국 바트", 1], ["AUD", "호주 달러", 1], ["NZD", "뉴질랜드 달러", 1],
+  ["JPY", "일본 엔", 100], ["CNY", "중국 위안", 1], ["USD", "미국 달러", 1],
+] as const;
+
+function TravelRates() {
+  const [data, setData] = useState<{ date: string; rates: Record<string, number> } | null>(null);
+  const [status, setStatus] = useState("조회 중…");
+  const [retry, setRetry] = useState(0);
+  const tick = useRefreshPulse(3600000);
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    let active = true;
+    setStatus("조회 중…");
+    fetch("https://api.frankfurter.dev/v1/latest?base=KRW&symbols=THB,AUD,NZD,JPY,CNY,USD", { signal: controller.signal, credentials: "omit" })
+      .then(async response => {
+        if (!response.ok) throw Error();
+        const result = await response.json();
+        if (result.base !== "KRW" || !result.date || !currencies.every(([key]) =>
+          Number.isFinite(result.rates?.[key]) && result.rates[key] > 0)) throw Error();
+        if (active) { setData(result); setStatus(""); }
+      })
+      .catch(() => { if (active) setStatus("갱신 실패"); })
+      .finally(() => clearTimeout(timer));
+    return () => { active = false; clearTimeout(timer); controller.abort(); };
+  }, [tick, retry]);
+  return (
+    <article className="xcard" style={{ marginBottom: 16 }}>
+      <header className="ch" style={{ flexWrap: "wrap" }}>
+        <span className="ci"><Icon n="chart" size={18} /></span><h3>여행 환율</h3>
+        <button className="xbtn line xsm" style={{ marginLeft: "auto" }} disabled={status === "조회 중…"} onClick={() => setRetry(n => n + 1)}>새로고침</button>
+      </header>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(min(145px,100%),1fr))", gap: 10 }}>
+        {currencies.map(([code, label, unit]) => (
+          <div key={code} style={{ padding: 12, borderRadius: 12, background: "var(--line)" }}>
+            <div style={{ color: "var(--mute)", fontSize: 13 }}>{label} · {unit} {code}</div>
+            <strong style={{ display: "block", marginTop: 5, fontSize: 19, fontVariantNumeric: "tabular-nums" }}>
+              {data ? (unit / data.rates[code]).toLocaleString("ko-KR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + "원" : "—"}
+            </strong>
+          </div>
+        ))}
+      </div>
+      <div role="status" style={{ marginTop: 12, fontSize: 12, color: "var(--mute)" }}>
+        {status && status + " · "}{data && data.date + " 기준 · "}Frankfurter 일별 참고 환율 · 환전 수수료 제외
+      </div>
+    </article>
+  );
+}
+
 function MtW({ user }: { user: User | null }) {
   const [d, setD] = useState<MtData | null>(null);
   const [err, setErr] = useState("");
